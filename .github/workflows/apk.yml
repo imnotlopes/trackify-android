@@ -1,0 +1,129 @@
+name: Gerar APK
+
+# Precisa, em Settings > Secrets and variables > Actions:
+#   Variáveis: TRACKIFY_URL (ex.: https://trackify.suaconta.workers.dev) e, se quiser, TRACKIFY_APP_ID
+#   Segredos:  GOOGLE_SERVICES_JSON, KEYSTORE_BASE64, KEYSTORE_SENHA e APP_ENVIO
+# Veja o README para gerar cada um.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      completo: ${{ steps.config.outputs.completo }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Sem a configuração completa (por exemplo no repositório original), o build só confere que o código
+      # compila, com uma configuração de teste, e não publica nada.
+      - name: Conferir a configuração
+        id: config
+        env:
+          URL: ${{ vars.TRACKIFY_URL }}
+          FIREBASE: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          KEYSTORE: ${{ secrets.KEYSTORE_BASE64 }}
+          SENHA: ${{ secrets.KEYSTORE_SENHA }}
+        run: |
+          falta=""
+          [ -n "$URL" ] || falta="$falta variável TRACKIFY_URL;"
+          [ -n "$FIREBASE" ] || falta="$falta segredo GOOGLE_SERVICES_JSON;"
+          [ -n "$KEYSTORE" ] || falta="$falta segredo KEYSTORE_BASE64;"
+          [ -n "$SENHA" ] || falta="$falta segredo KEYSTORE_SENHA;"
+          if [ -n "$falta" ]; then
+            echo "::warning::Falta configurar:$falta veja o README. Este build só confere que o código compila."
+            echo "completo=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "completo=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Montar a configuração do Firebase e a chave
+        if: steps.config.outputs.completo == 'true'
+        env:
+          FIREBASE: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          KEYSTORE: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$FIREBASE" > app/google-services.json
+          printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/trackify.jks"
+
+      - name: Configuração de teste (só para compilar)
+        if: steps.config.outputs.completo != 'true'
+        run: |
+          cat > app/google-services.json <<'JSON'
+          {"project_info":{"project_number":"000000000000","project_id":"trackify-teste","storage_bucket":"trackify-teste.appspot.com"},
+           "client":[{"client_info":{"mobilesdk_app_id":"1:000000000000:android:0000000000000000","android_client_info":{"package_name":"app.trackify"}},
+           "api_key":[{"current_key":"chave-de-teste"}]}],"configuration_version":"1"}
+          JSON
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Compilar
+        env:
+          TRACKIFY_URL: ${{ vars.TRACKIFY_URL }}
+          TRACKIFY_APP_ID: ${{ vars.TRACKIFY_APP_ID }}
+          TRACKIFY_KEYSTORE: ${{ runner.temp }}/trackify.jks
+          TRACKIFY_KEYSTORE_SENHA: ${{ secrets.KEYSTORE_SENHA }}
+          TRACKIFY_KEY_ALIAS: ${{ vars.TRACKIFY_KEY_ALIAS }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Apagar a chave
+        if: always()
+        run: rm -f "$RUNNER_TEMP/trackify.jks" app/google-services.json
+
+      - name: Renomear
+        if: steps.config.outputs.completo == 'true'
+        run: cp app/build/outputs/apk/release/app-release.apk Trackify.apk
+
+      - uses: actions/upload-artifact@v4
+        if: steps.config.outputs.completo == 'true'
+        with:
+          name: Trackify-apk
+          path: Trackify.apk
+
+      - name: Publicar a versão
+        if: steps.config.outputs.completo == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}" Trackify.apk --title "Trackify ${{ github.run_number }}" --notes "APK gerado do commit ${{ github.sha }}" --latest
+
+  # Manda o APK para o seu Trackify: é de lá que o botão "Atualizar app" e o link /app/baixar
+  # pegam a versão nova. Usa a chave de envio APP_ENVIO, a mesma guardada no Worker.
+  enviar:
+    needs: apk
+    if: needs.apk.outputs.completo == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Trackify-apk
+
+      - name: Enviar para o Trackify
+        env:
+          APP_ENVIO: ${{ secrets.APP_ENVIO }}
+          URL: ${{ vars.TRACKIFY_URL }}
+          VERSAO: ${{ github.run_number }}
+        run: |
+          if [ -z "$APP_ENVIO" ]; then echo "::warning::Sem o segredo APP_ENVIO: o APK ficou só em Releases."; exit 0; fi
+          curl -sS --fail-with-body -X POST \
+            -H "Authorization: Bearer $APP_ENVIO" \
+            -H "X-Versao: $VERSAO" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary @Trackify.apk \
+            "${URL%/}/app/enviar"
